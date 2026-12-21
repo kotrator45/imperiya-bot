@@ -1,3 +1,238 @@
+𝐺𝑜𝑜𝑠𝑒𝑐ℎ𝑒𝑘🥊, [21.12.2026 22:05]
+import asyncio
+import json
+import logging
+import os
+from datetime import datetime, timedelta, timezone, time as dtime
+from pathlib import Path
+from typing import Optional
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command
+from aiogram.types import Message, ChatMemberUpdated
+from aiogram.enums import ParseMode, ChatMemberStatus
+from aiogram.client.default import DefaultBotProperties
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiohttp import web
+
+# ============ CONFIG ============
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+WEBHOOK_URL = os.getenv("WEBHOOK_URL")
+PORT = int(os.getenv("PORT", 8080))
+TZ_OFFSET_HOURS = int(os.getenv("TZ_OFFSET", "3"))
+
+MAX_HEARTS = 7
+START_HEARTS = 3
+HEART_GAIN_INTERVAL_MIN = 20
+HEART_LOSS_INTERVAL_MIN = 120
+QUIET_START_HOUR = 22
+QUIET_END_HOUR = 10
+DECAY_CHECK_SEC = 300
+
+DB_PATH = Path(os.getenv("DB_PATH", "data.json"))
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+log = logging.getLogger("bot")
+
+
+# ============ TIME HELPERS ============
+def now_local() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=TZ_OFFSET_HOURS)
+
+
+def is_quiet_hours(dt: Optional[datetime] = None) -> bool:
+    if dt is None:
+        dt = now_local()
+    h = dt.hour
+    return h >= QUIET_START_HOUR or h < QUIET_END_HOUR
+
+
+def compute_active_seconds(last_msg: datetime, now: datetime) -> int:
+    if last_msg >= now:
+        return 0
+    total = (now - last_msg).total_seconds()
+    quiet = 0.0
+    day = last_msg.date() - timedelta(days=1)
+    end_day = now.date()
+    while day <= end_day:
+        qs = datetime.combine(day, dtime(QUIET_START_HOUR, 0))
+        qe = datetime.combine(day + timedelta(days=1), dtime(QUIET_END_HOUR, 0))
+        o_start = max(last_msg, qs)
+        o_end = min(now, qe)
+        if o_end > o_start:
+            quiet += (o_end - o_start).total_seconds()
+        day += timedelta(days=1)
+    return int(max(0, total - quiet))
+
+
+# ============ STORAGE ============
+class Storage:
+    def init(self, path: Path):
+        self.path = path
+        self.data = {"chats": {}}
+        self._load()
+
+    def _load(self):
+        if self.path.exists():
+            try:
+                self.data = json.loads(self.path.read_text(encoding="utf-8"))
+                log.info(f"DB loaded: {len(self.data.get('chats', {}))} chats")
+            except Exception as e:
+                log.warning(f"Failed to load DB: {e}")
+
+    def save(self):
+        tmp = self.path.with_suffix(".tmp")
+        try:
+            tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.path)
+        except Exception as e:
+            log.error(f"Failed to save DB: {e}")
+
+    def _chat(self, chat_id: int) -> dict:
+        return self.data["chats"].setdefault(str(chat_id), {"users": {}})
+
+    def get_user(self, chat_id: int, user_id: int) -> Optional[dict]:
+        chat = self.data["chats"].get(str(chat_id))
+        if not chat:
+            return None
+        return chat.get("users", {}).get(str(user_id))
+
+    def ensure_user(self, chat_id: int, user_id: int,
+                    username: Optional[str], full_name: str) -> dict:
+        chat = self._chat(chat_id)
+        users = chat.setdefault("users", {})
+        uid = str(user_id)
+        now = now_local()
+        now_iso = now.isoformat()
+        if uid not in users:
+            users[uid] = {
+                "hearts": START_HEARTS,
+                "total_hearts": START_HEARTS,
+                "joined_at": now_iso,
+                "joined_exact": False,
+                "last_message_at": now_iso,
+                "last_heart_gain": now_iso,
+                "daily_messages": 0,
+
+𝐺𝑜𝑜𝑠𝑒𝑐ℎ𝑒𝑘🥊, [21.12.2026 22:05]
+"daily_date": now.date().isoformat(),
+                "total_messages": 0,
+                "pending_losses": 0,
+                "username": username or "",
+                "full_name": full_name,
+            }
+        else:
+            if username is not None:
+                users[uid]["username"] = username
+            users[uid]["full_name"] = full_name
+        return users[uid]
+
+
+storage = Storage(DB_PATH)
+
+# ============ BOT & DISPATCHER ============
+bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+dp = Dispatcher()
+router = Router()
+dp.include_router(router)
+
+
+# ============ HANDLERS ============
+@router.message(F.new_chat_members)
+async def on_join(message: Message):
+    joined = []
+    for member in message.new_chat_members:
+        if member.is_bot:
+            continue
+        user = storage.ensure_user(message.chat.id, member.id, member.username, member.full_name)
+        user["joined_at"] = now_local().isoformat()
+        user["joined_exact"] = True
+        joined.append(member)
+    storage.save()
+    if joined:
+        mentions = ", ".join(m.mention_html() for m in joined)
+        await message.answer(
+            f"👋 Добро пожаловать, {mentions}!\nНапиши /stats, чтобы увидеть свою статистику."
+        )
+
+
+@router.my_chat_member()
+async def on_bot_added(event: ChatMemberUpdated):
+    if event.new_chat_member.status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR):
+        try:
+            await bot.send_message(
+                event.chat.id,
+                "👋 Привет! Я бот для отслеживания активности.\nНапиши /stats, чтобы увидеть свою статистику."
+            )
+        except Exception:
+            pass
+
+
+@router.message(Command("stats", "stat", "profile", "me", "info"))
+async def cmd_stats(message: Message):
+    if message.chat.type == "private":
+        return await message.answer("Добавь меня в группу и напиши /stats там.")
+
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target = message.reply_to_message.from_user
+    else:
+        target = message.from_user
+
+    if target.is_bot:
+        return await message.reply("🤖 Это бот, у него нет статистики.")
+
+    now = now_local()
+    today = now.date().isoformat()
+
+    user = storage.get_user(message.chat.id, target.id)
+    if not user:
+        user = storage.ensure_user(message.chat.id, target.id, target.username, target.full_name)
+        storage.save()
+
+    daily_messages = user["daily_messages"] if user["daily_date"] == today else 0
+
+    joined = datetime.fromisoformat(user["joined_at"])
+    delta = now - joined
+    days = int(delta.total_seconds() // 86400)
+    hours_rem = int((delta.total_seconds() % 86400) // 3600)
+    time_str = f"{days} д. {hours_rem} ч." if days > 0 else f"{hours_rem} ч."
+    if not user.get("joined_exact", False):
+        time_str += " (≈)"
+
+    role = "👤 Участник"
+    try:
+        member = await message.chat.get_member(target.id)
+        if member.status == ChatMemberStatus.CREATOR:
+            role = "👑 Создатель"
+        elif member.status == ChatMemberStatus.ADMINISTRATOR:
+            role = "🛡️ Администратор"
+        elif member.status == ChatMemberStatus.RESTRICTED:
+            role = "🔒 Ограничен"
+    except Exception:
+        pass
+
+    hearts = user["hearts"]
+    hearts_bar = "❤️" * hearts + "🤍" * (MAX_HEARTS - hearts)
+    quiet_note = "\n🌙 <i>Тихие часы (22:00–10:00): сердца не меняются</i>" if is_quiet_hours(now) else ""
+
+    text = (
+        f"<b>📊 Статистика</b>\n\n"
+        f"👤 <b>{target.full_name}</b>\n"
+        f"🎭 {role}\n\n"
+        f"❤️ <b>{hearts}/{MAX_HEARTS}</b>\n"
+        f"{hearts_bar}\n\n"
+        f"⏱ В чате: {time_str}\n"
+        f"💬 Сегодня: {daily_messages}\n"
+        f"💬 Всего: {user['total_messages']}\n"
+        f"⭐ Сердец накоплено: {user['total_hearts']}"
+        f"{quiet_note}"
+    )
+    await message.reply(text)
+
+𝐺𝑜𝑜𝑠𝑒𝑐ℎ𝑒𝑘🥊, [21.12.2026 22:05]
 @router.message(Command("help", "start"))
 async def cmd_help(message: Message):
     text = (
@@ -122,7 +357,9 @@ def main():
 
     SimpleRequestHandler(dispatcher=dp, bot=bot).register(app, path="/webhook")
     setup_application(app, dp, bot=bot)
-    log.info(f"Starting web server on 0.0.0.0:{PORT}")
+
+𝐺𝑜𝑜𝑠𝑒𝑐ℎ𝑒𝑘🥊, [21.12.2026 22:05]
+log.info(f"Starting web server on 0.0.0.0:{PORT}")
     web.run_app(app, host="0.0.0.0", port=PORT)
 
 
