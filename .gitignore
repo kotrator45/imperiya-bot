@@ -1,1 +1,9 @@
-
+.env
+data.json
+data.json.tmp
+pycache/
+*.pyc
+venv/
+.idea/
+.vscode/
+.DS_Store
